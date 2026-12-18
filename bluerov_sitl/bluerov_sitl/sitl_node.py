@@ -64,6 +64,7 @@ vehicle (e.g. via QGroundControl's parameter list, or
 is all +1, matching the firmware default -- which will be WRONG for any
 vehicle that has reversed thrusters.
 """
+import dataclasses
 import time
 from pathlib import Path
 
@@ -77,7 +78,7 @@ from ament_index_python.packages import (
 
 from mavros_msgs.msg import OverrideRCIn, RCIn
 from sensor_msgs.msg import Imu
-from rcl_interfaces.msg import SetParametersResult
+from rcl_interfaces.msg import ParameterDescriptor, SetParametersResult
 
 try:
     from mavros_msgs.msg import State as MavrosState
@@ -94,7 +95,7 @@ from brov_msgs.msg import Topics as BrovTopics
 from bluerov_sitl.rc_channel import RCChannel, ChannelMode
 from bluerov_sitl.motor_mixer_6dof import SixDofMixer, MixerConfig
 from bluerov_sitl.attitude_control import (
-    Quat, flu_enu_to_frd_ned, flu_to_frd_rates,
+    Quat, SubAttitudeDefaults, flu_enu_to_frd_ned, flu_to_frd_rates,
 )
 from bluerov_sitl.modes import MODES, ManualMode, StabilizeMode
 
@@ -183,6 +184,7 @@ class BlueRovSitlNode(Node):
             "pilot_gain": self.get_parameter("pilot_gain").value,
         }
         self.modes = {name: cls(self.channels, mode_params) for name, cls in MODES.items()}
+        self.modes[StabilizeMode.name].ac.set_gains(self._attitude_gains_from_params())
         self._mode_name = None
         self._last_tick_s = None
 
@@ -196,7 +198,11 @@ class BlueRovSitlNode(Node):
             raise ValueError(
                 f"imu_frame must be 'ros' or 'ardupilot', got "
                 f"{self._imu_frame!r}")
-        self.imu_sub = self.create_subscription(Imu, imu_topic, self._on_imu, 10)
+        self.imu_sub = self.create_subscription(Imu, imu_topic, self._on_imu, 50)
+        self._stabilize_on_imu = bool(self.get_parameter("stabilize_on_imu").value)
+        self._imu_sample_dt = float(self.get_parameter("imu_sample_period_s").value)
+        self._last_imu_raw = None
+        self._last_out = None
 
         self._set_mode(self.get_parameter("flight_mode").value, initial=True)
         self.add_on_set_parameters_callback(self._on_set_parameters)
@@ -295,6 +301,26 @@ class BlueRovSitlNode(Node):
 
         self.declare_parameter("publish_rate_hz", 50.0)
         self.declare_parameter("assume_armed_for_testing", False)
+
+        # Run the STABILIZE controller once per FRESH attitude sample, like
+        # the flight controller's IMU-driven loop, instead of on the wall-clock
+        # timer. Repeated messages (same orientation and rates) are ignored and
+        # the timer only re-sends the last output between samples. This keeps
+        # the integrators from winding up on stale attitude while the simulator
+        # stalls, and keeps the loop in simulation time when it runs slower
+        # than real time. dt per sample is imu_sample_period_s: the period at
+        # which the simulator samples the IMU (one Unity physics step).
+        self.declare_parameter("stabilize_on_imu", True)
+        self.declare_parameter("imu_sample_period_s", 0.02)
+
+        # STABILIZE attitude-controller gains, one "atc.<field>" parameter per
+        # SubAttitudeDefaults field. Unset -> the vendored ArduSub default.
+        # Runtime-settable, like ATC_* on the vehicle:
+        #     ros2 param set /bluerov_sitl atc.rate_rp_p 0.2
+        for f in dataclasses.fields(SubAttitudeDefaults):
+            # dynamic_typing so `... atc.angle_p_roll 6` (an int) is accepted too.
+            self.declare_parameter(f"atc.{f.name}", float(f.default),
+                                   ParameterDescriptor(dynamic_typing=True))
 
     def _load_parameters(self):
         self.yaw_scale = self.get_parameter("yaw_scale").value
@@ -452,8 +478,29 @@ class BlueRovSitlNode(Node):
                 "neutral until it arrives."
             )
 
+    def _attitude_gains_from_params(self, overrides=None) -> SubAttitudeDefaults:
+        overrides = overrides or {}
+        return SubAttitudeDefaults(**{
+            f.name: float(overrides.get(f"atc.{f.name}",
+                                        self.get_parameter(f"atc.{f.name}").value))
+            for f in dataclasses.fields(SubAttitudeDefaults)})
+
     def _on_set_parameters(self, params):
-        """Allows `ros2 param set <node> flight_mode stabilize` at runtime."""
+        """
+        Runtime changes: `flight_mode` (manual/stabilize) and the `atc.*`
+        attitude-controller gains.
+        """
+        atc = {p.name: p.value for p in params if p.name.startswith("atc.")}
+        if atc:
+            try:
+                bad = [n for n, v in atc.items() if float(v) < 0.0]
+            except (TypeError, ValueError):
+                return SetParametersResult(successful=False, reason="atc.* must be numbers")
+            if bad:
+                return SetParametersResult(successful=False,
+                                           reason=f"atc.* must be >= 0: {bad}")
+            self.modes[StabilizeMode.name].ac.set_gains(self._attitude_gains_from_params(atc))
+            self.get_logger().info(f"attitude gains updated: {atc}")
         for p in params:
             if p.name != "flight_mode":
                 continue
@@ -479,12 +526,24 @@ class BlueRovSitlNode(Node):
                  msg.orientation.y, msg.orientation.z)
         gyro = (msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z)
 
+        # Skip exact re-sends (same stamp AND same data): the Unity publisher
+        # repeats a sample to keep its nominal rate. Either changing counts as
+        # new -- comparing data alone would never step a vehicle at perfect
+        # rest, and Unity's stamps are too coarse to use alone.
+        raw = (msg.header.stamp.sec, msg.header.stamp.nanosec, q.w, q.x, q.y, q.z) + gyro
+        if raw == self._last_imu_raw:
+            return
+        self._last_imu_raw = raw
+
         if self._imu_frame == "ros":
             q = flu_enu_to_frd_ned(q)
             gyro = flu_to_frd_rates(gyro)
 
         self.modes[StabilizeMode.name].set_attitude(q, gyro)
         self._attitude_stamp_s = time.monotonic()
+
+        if self._stabilize_on_imu and self._mode_name == StabilizeMode.name:
+            self._control_step(self._attitude_stamp_s, self._imu_sample_dt)
 
     def _attitude_is_fresh(self, now: float) -> bool:
         return (self._attitude_stamp_s is not None
@@ -504,6 +563,17 @@ class BlueRovSitlNode(Node):
     def _on_timer(self):
         now = time.monotonic()
 
+        # IMU-driven STABILIZE: the controller already ran on the last fresh
+        # sample; just keep the output stream alive. If attitude has gone stale,
+        # fall through so the neutral fallback below applies.
+        if (self._stabilize_on_imu and self._mode_name == StabilizeMode.name
+                and self._attitude_is_fresh(now)):
+            self._last_tick_s = now
+            if self._last_out is not None:
+                self._last_out.header.stamp = self.get_clock().now().to_msg()
+                self.pwm_pub.publish(self._last_out)
+            return
+
         # Real dt, not the nominal timer period: the rate PIDs and the yaw
         # target integrator both need the interval that actually elapsed, and
         # a Python timer does not hit its period exactly.
@@ -513,7 +583,9 @@ class BlueRovSitlNode(Node):
             if 0.0 < measured < 1.0:
                 dt = measured
         self._last_tick_s = now
+        self._control_step(now, dt)
 
+    def _control_step(self, now: float, dt: float):
         armed = self._armed or self._assume_armed
         mode = self.modes[self._mode_name]
 
@@ -550,6 +622,7 @@ class BlueRovSitlNode(Node):
             channels[motor_num - 1] = pwm
         out.channels = channels
 
+        self._last_out = out
         self.pwm_pub.publish(out)
 
 

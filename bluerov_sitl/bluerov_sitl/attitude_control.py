@@ -390,6 +390,22 @@ class AttitudeControlSub:
         self._ang_vel_body = [0.0, 0.0, 0.0]
         self.thrust_error_angle_rad = 0.0
 
+    def set_gains(self, defaults: SubAttitudeDefaults):
+        """
+        Swap in new gains/limits without rebuilding the controller, i.e.
+        what changing ATC_* parameters on a live vehicle does: the PIDs keep
+        their integrators and filter state, only the coefficients change.
+        """
+        self.d = d = defaults
+        for pid, (p, i, dd, imax, filt) in (
+            (self.rate_roll, (d.rate_rp_p, d.rate_rp_i, d.rate_rp_d, d.rate_rp_imax, d.rate_rp_filt_hz)),
+            (self.rate_pitch, (d.rate_rp_p, d.rate_rp_i, d.rate_rp_d, d.rate_rp_imax, d.rate_rp_filt_hz)),
+            (self.rate_yaw, (d.rate_yaw_p, d.rate_yaw_i, d.rate_yaw_d, d.rate_yaw_imax, d.rate_yaw_filt_hz)),
+        ):
+            pid.kp, pid.ki, pid.kd, pid.kimax = p, i, dd, abs(imax)
+            pid.filt_t_hz = pid.filt_d_hz = filt
+            pid._integrator = constrain(pid._integrator, -pid.kimax, pid.kimax)
+
     # -- feedback ---------------------------------------------------------
     def set_attitude_body(self, q: Quat):
         self.attitude_body = q.normalize()

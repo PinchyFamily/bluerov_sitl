@@ -192,6 +192,18 @@ def test_gains_are_the_vendored_sub_defaults():
     assert (d.rate_rp_filt_hz, d.rate_yaw_filt_hz) == (30.0, 5.0)
 
 
+def test_set_gains_updates_live_pids_and_clamps_integrator():
+    """atc.* runtime retune: coefficients change, state is kept but re-limited."""
+    ac = AttitudeControlSub()
+    ac.rate_yaw._integrator = 0.2
+    new = SubAttitudeDefaults(rate_rp_p=0.3, rate_rp_d=0.01, rate_yaw_i=0.05, rate_yaw_imax=0.1)
+    ac.set_gains(new)
+    assert ac.d is new
+    assert (ac.rate_roll.kp, ac.rate_pitch.kp, ac.rate_roll.kd) == (0.3, 0.3, 0.01)
+    assert (ac.rate_yaw.ki, ac.rate_yaw.kimax) == (0.05, 0.1)
+    assert ac.rate_yaw._integrator == pytest.approx(0.1)
+
+
 # --- ROS <-> ArduPilot frame conversion ------------------------------------
 
 def test_frame_conversion_preserves_level():

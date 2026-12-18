@@ -66,14 +66,15 @@ bluerov_sitl:
     # Flight mode: "manual" or "stabilize". Switch at runtime with
     #   ros2 param set /bluerov_sitl flight_mode stabilize
     # ------------------------------------------------------------------
-    flight_mode: "stabilize"
+    flight_mode: "manual"
 
     # --- STABILIZE only. MANUAL ignores everything below. --------------
     # STABILIZE is a CLOSED LOOP: it needs the vehicle's attitude. Without
     # fresh data on this topic the node holds every thruster neutral rather
     # than stabilizing against a stale orientation.
     # imu_topic: "/BlueROV2_Heavy/mavros/imu/data_raw"
-    attitude_timeout_s: 0.5
+    # Above Unity's ~0.5 s stalls, so a stall does not reset the controller.
+    attitude_timeout_s: 1.0
 
     # Frame of the incoming IMU attitude/rates.
     #   "ros"       -- REP-103, world ENU + body FLU. What mavros publishes
@@ -97,6 +98,32 @@ bluerov_sitl:
     # This does NOT scale any output -- see the README. Its only effect is
     # shrinking the STABILIZE yaw deadzone (mode_stabilize.cpp:35).
     pilot_gain: 0.5
+
+    # STABILIZE attitude-controller gains (SubAttitudeDefaults fields; any
+    # field not listed keeps the vendored ArduSub default). Runtime-settable:
+    #     ros2 param set /bluerov_sitl atc.rate_yaw_p 0.35
+    # Tuned 2026-12-18 for the Unity BlueROV2_Heavy dynamics fitted to the real
+    # vehicle "bubble" (HydroDamping model): rate P from an offline search on
+    # that model, integrators and yaw softened in live trials, because Unity
+    # only exchanges ROS messages once per rendered frame, runs below real
+    # time and stalls for ~0.5 s every ~1.5 s. With the stock gains it slowly
+    # oscillated in roll and yaw. Not for the real vehicle, which runs its own
+    # ArduSub with its own ATC_* params. Stock ArduSub values in brackets.
+    atc:
+      angle_p_roll: 2.63     # [6.0]
+      angle_p_pitch: 2.63    # [6.0]
+      angle_p_yaw: 2.0       # [6.0]
+      rate_rp_p: 0.324       # [0.135]
+      rate_rp_i: 0.09        # [0.090]
+      rate_rp_d: 0.00015     # [0.0036]
+      rate_yaw_p: 0.35       # [0.180]
+      rate_yaw_i: 0.01       # [0.018]
+      rate_yaw_d: 0.0        # [0.0]
+
+    # Run the controller once per new IMU sample (dt = imu_sample_period_s,
+    # one Unity physics step) rather than on the wall-clock timer.
+    stabilize_on_imu: true
+    imu_sample_period_s: 0.02
 
     publish_rate_hz: 50.0
 
